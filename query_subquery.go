@@ -3,6 +3,7 @@ package ant
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"unsafe"
@@ -229,8 +230,8 @@ func FromFunc[T any](h Handle, call string, args ...any) *Query[T] {
 
 // Values reads rows held in memory as if they were a table, for joining against a
 // list or using it in a subquery. It works on every dialect: PostgreSQL casts
-// each value to its column's type, and the others write the rows as they are.
-// Results are not tracked.
+// each value to its column's type, and the others write the rows as they are,
+// but for a decimal, which they would compare as text. Results are not tracked.
 //
 //	wanted := ant.Values(db, Wanted{ID: 1, Limit: 5}, Wanted{ID: 2, Limit: 9})
 //	ant.JoinSub(db.Users.Query(), wanted, ant.EqCol(&Users.ID, &Wanteds.ID))
@@ -255,11 +256,14 @@ func Values[T any](h Handle, rows ...T) *Query[T] {
 		return q
 	}
 	// Casts tell PostgreSQL what a bound value is. A dialect with no column
-	// types, or one that says it needs no casts, takes that from the values.
+	// types, or one that says it needs no casts, takes that from the values,
+	// which tells it wrong only for a decimal.
 	d, err := migrationsOf(s.dialect, s.settings)
-	if err == nil && (d.Types == nil || dialect.SyntaxOf(s.dialect).UntypedValues) {
+	if err == nil && d.Types == nil {
 		err = schema.ErrUnsupported
 	}
+
+	untyped := dialect.SyntaxOf(s.dialect).UntypedValues
 
 	if err != nil && !errors.Is(err, schema.ErrUnsupported) {
 		q.fail(err)
@@ -278,7 +282,11 @@ func Values[T any](h Handle, rows ...T) *Query[T] {
 	for i, f := range fields {
 		values.Columns = append(values.Columns, f.Column)
 
-		if err == nil {
+		switch {
+		case err != nil:
+		case untyped:
+			types[i] = decimalType(d, f)
+		default:
 			valueType, _ := columnValue(f.Type)
 			types[i] = columnTypeFor(d, valueType, f.Storage)
 
@@ -314,4 +322,41 @@ func Values[T any](h Handle, rows ...T) *Query[T] {
 	q.fromKey = slices.Contains(fields, model.Key())
 
 	return q
+}
+
+// decimalType returns the type to cast a decimal of f to where a bound value
+// needs none otherwise, or "" for any other field. The driver binds a decimal as
+// text, and a derived table has no column whose type would convert it, so "9"
+// would be more than "10".
+//
+// It is the type a column gets with no precision declared, the widest one, since
+// MySQL cuts a value that does not fit a cast down to the largest that does. A
+// column declared as something else, such as TEXT on SQLite, holds the text.
+func decimalType(d *schema.Dialect, f *meta.Field) string {
+	valueType, _ := columnValue(f.Type)
+	if !isDecimal(valueType) {
+		return ""
+	}
+
+	column := strings.ToLower(columnTypeFor(d, valueType, f.Storage))
+	if column != "" && !strings.HasPrefix(column, "decimal") &&
+		!strings.HasPrefix(column, "numeric") {
+		return ""
+	}
+
+	return columnTypeFor(d, innerDecimal(valueType), meta.Storage{})
+}
+
+// innerDecimal returns the decimal a type embeds, which has a column type where
+// the type itself has none, or t if it embeds none.
+func innerDecimal(t reflect.Type) reflect.Type {
+	t = heldType(t)
+
+	for f := range t.Fields() {
+		if f.Anonymous && isDecimal(f.Type) {
+			return innerDecimal(f.Type)
+		}
+	}
+
+	return t
 }
