@@ -1,15 +1,17 @@
 package ant
 
 import (
+	"database/sql/driver"
 	"errors"
 	"fmt"
-	"reflect"
+	"iter"
 	"slices"
 	"strings"
 	"unsafe"
 
 	"github.com/skudra-go/ant/dialect"
 	"github.com/skudra-go/ant/internal/meta"
+	"github.com/skudra-go/ant/internal/valuer"
 	"github.com/skudra-go/ant/qb"
 	"github.com/skudra-go/ant/schema"
 )
@@ -231,7 +233,9 @@ func FromFunc[T any](h Handle, call string, args ...any) *Query[T] {
 // Values reads rows held in memory as if they were a table, for joining against a
 // list or using it in a subquery. It works on every dialect: PostgreSQL casts
 // each value to its column's type, and the others write the rows as they are,
-// but for a decimal, which they would compare as text. Results are not tracked.
+// but for a decimal, which they would compare as text: it is cast to a type that
+// holds every row's, and a ValidationError says when the database has none.
+// Results are not tracked.
 //
 //	wanted := ant.Values(db, Wanted{ID: 1, Limit: 5}, Wanted{ID: 2, Limit: 9})
 //	ant.JoinSub(db.Users.Query(), wanted, ant.EqCol(&Users.ID, &Wanteds.ID))
@@ -285,7 +289,22 @@ func Values[T any](h Handle, rows ...T) *Query[T] {
 		switch {
 		case err != nil:
 		case untyped:
-			types[i] = decimalType(d, f)
+			held := func(yield func(any) bool) {
+				for r := range rows {
+					if !yield(f.Value(unsafe.Pointer(&rows[r])).Interface()) {
+						return
+					}
+				}
+			}
+
+			cast, unfit := decimalCast(s.dialect, d, f, held)
+			if unfit != nil {
+				q.base().fail(&ValidationError{Model: model.Type.Name(), Field: f.JSON, Err: unfit})
+
+				return q
+			}
+
+			types[i] = cast
 		default:
 			valueType, _ := columnValue(f.Type)
 			types[i] = columnTypeFor(d, valueType, f.Storage)
@@ -324,39 +343,120 @@ func Values[T any](h Handle, rows ...T) *Query[T] {
 	return q
 }
 
-// decimalType returns the type to cast a decimal of f to where a bound value
-// needs none otherwise, or "" for any other field. The driver binds a decimal as
-// text, and a derived table has no column whose type would convert it, so "9"
-// would be more than "10".
+// decimalCast returns the type to cast the decimals of f to, which values gives,
+// where a bound value needs no cast otherwise, or "" to leave them as they are.
+// The driver binds a decimal as text, and a derived table has no column whose
+// type would convert it, so "9" would be more than "10".
 //
-// It is the type a column gets with no precision declared, the widest one, since
-// MySQL cuts a value that does not fit a cast down to the largest that does. A
-// column declared as something else, such as TEXT on SQLite, holds the text.
-func decimalType(d *schema.Dialect, f *meta.Field) string {
+// A column declared as text, such as TEXT on SQLite, holds the text and orders
+// by it. Any other declared type is a number's. The cast is not to that type,
+// which can round a value or cut it to fit.
+func decimalCast(
+	to dialect.Dialect,
+	d *schema.Dialect,
+	f *meta.Field,
+	values iter.Seq[any],
+) (string, error) {
 	valueType, _ := columnValue(f.Type)
-	if !isDecimal(valueType) {
-		return ""
+	if !isDecimal(valueType) || holdsText(columnTypeFor(d, valueType, f.Storage)) {
+		return "", nil
 	}
 
-	column := strings.ToLower(columnTypeFor(d, valueType, f.Storage))
-	if column != "" && !strings.HasPrefix(column, "decimal") &&
-		!strings.HasPrefix(column, "numeric") {
-		return ""
+	exact := dialect.SyntaxOf(to).DecimalDigits
+	whole, fraction := 0, 0
+
+	for v := range values {
+		bound, err := driver.DefaultParameterConverter.ConvertValue(dialect.Arg(to, f.Bound(v)))
+		if err != nil || bound == nil {
+			continue // binding reports the error, and a NULL has no digits
+		}
+
+		text, ok := bound.(string)
+		if !ok {
+			return "", nil // a type with a Value of its own, such as cents
+		}
+
+		before, after, ok := decimalDigits(text)
+		if !ok {
+			return "", nil
+		}
+
+		if n := valuer.SignificantDigits(text); exact > 0 && n > exact {
+			return "", fmt.Errorf(
+				"a decimal with %d significant digits is more than %s keeps exactly (%d)",
+				n,
+				to.Name(),
+				exact,
+			)
+		}
+
+		whole, fraction = max(whole, before), max(fraction, after)
 	}
 
-	return columnTypeFor(d, innerDecimal(valueType), meta.Storage{})
+	return decimalHolding(to.Name(), whole, fraction)
 }
 
-// innerDecimal returns the decimal a type embeds, which has a column type where
-// the type itself has none, or t if it embeds none.
-func innerDecimal(t reflect.Type) reflect.Type {
-	t = heldType(t)
+// decimalHolding returns the decimal type of a database for values with up to
+// whole digits before the point and fraction after it, "" for a database it
+// does not know, or an error if none holds them.
+//
+// It is the type a decimal column gets with no precision declared, with the point
+// moved only as far as the values need. It keeps every digit the database allows,
+// as a value compared with the column can be longer than the rows' own.
+func decimalHolding(database string, whole, fraction int) (string, error) {
+	var digits, scale, maxScale int
 
-	for f := range t.Fields() {
-		if f.Anonymous && isDecimal(f.Type) {
-			return innerDecimal(f.Type)
-		}
+	switch database {
+	case "sqlite":
+		return "numeric", nil
+	case "mysql":
+		digits, scale, maxScale = 65, 30, 30
+	case "mariadb":
+		digits, scale, maxScale = 65, 30, 38
+	case "sqlserver":
+		digits, scale, maxScale = 38, 18, 38
+	default:
+		return "", nil
 	}
 
-	return t
+	if whole+fraction > digits || fraction > maxScale {
+		return "", fmt.Errorf(
+			"the rows have decimals with up to %d digits before the point and %d after it, "+
+				"and a decimal on %s has at most %d digits, %d of them after the point",
+			whole,
+			fraction,
+			database,
+			digits,
+			maxScale,
+		)
+	}
+
+	scale = min(max(scale, fraction), digits-whole)
+
+	return fmt.Sprintf("decimal(%d,%d)", digits, scale), nil
+}
+
+// decimalDigits returns how many digits the decimal text has before the point
+// and after it, without the zeros that change nothing. It reports false for
+// text that is no plain decimal.
+func decimalDigits(text string) (whole, fraction int, ok bool) {
+	text = strings.TrimPrefix(text, "-")
+	before, after, _ := strings.Cut(text, ".")
+
+	if before+after == "" || strings.Trim(before+after, "0123456789") != "" {
+		return 0, 0, false
+	}
+
+	return len(strings.TrimLeft(before, "0")), len(strings.TrimRight(after, "0")), true
+}
+
+// holdsText reports whether a column of the declared type keeps a decimal's text
+// as it is, in characters or bytes.
+func holdsText(columnType string) bool {
+	columnType = strings.ToLower(columnType)
+
+	return slices.ContainsFunc(
+		[]string{"char", "text", "clob", "blob", "binary"},
+		func(name string) bool { return strings.Contains(columnType, name) },
+	)
 }
